@@ -73,6 +73,16 @@ class TestGrokBranch(unittest.TestCase):
         agy = tp.build_cli_args({"name": "Dix", "command": "agy", "args": ["--model", "m", "-p", "{prompt}"]})
         self.assertEqual(agy[0], "--sandbox")
 
+    def test_claude_launcher_wrappers_take_the_claude_branch(self):
+        # claude-alibaba/claude-tencent exec claude under a subscription endpoint.
+        # Verbatim args would carry the wrapper's --dangerously-skip-permissions
+        # into the reviewed checkout with full write access.
+        for cmd in ("claude-alibaba", "/home/x/.local/bin/claude-tencent"):
+            args = tp.build_cli_args({"name": "W", "command": cmd, "args": ["--model", "m", "-p"]})
+            self.assertIn("--allowedTools", args, cmd)
+            self.assertEqual(args[args.index("--permission-mode") + 1], "default", cmd)
+            self.assertIn("--disallowedTools", args, cmd)
+
     def test_an_unknown_cli_keeps_its_args_verbatim(self):
         args = ["--flag", "-p", "{prompt}"]
         self.assertEqual(tp.build_cli_args({"name": "X", "command": "other-cli", "args": args}), args)

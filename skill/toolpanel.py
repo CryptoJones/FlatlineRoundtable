@@ -217,7 +217,12 @@ def build_cli_args(lane):
     running anything."""
     args = list(lane["args"])
     command = os.path.basename(str(lane["command"]))
-    if command == "claude":
+    if command == "claude" or command.startswith("claude-"):
+        # `claude-alibaba`, `claude-tencent`, `claude-minimax`, ... are launcher
+        # scripts that exec the claude CLI under a subscription endpoint; they
+        # take this branch too. Without it they kept their stored args verbatim
+        # — including the wrapper's own --dangerously-skip-permissions — and
+        # reviewed the checkout with full write and exec access.
         # Read-only tools, no user hooks: the lane must see the repo, not this operator's memory.
         args += ["--allowedTools", "Read,Grep,Glob,Bash(git diff:*),Bash(git show:*),Bash(git log:*),Bash(git grep:*)",
                  # bypassPermissions in the user's settings would otherwise hand the
