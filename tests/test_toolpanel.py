@@ -11,6 +11,7 @@ import importlib.util
 import os
 import shutil
 import tempfile
+import time
 import textwrap
 import unittest
 from pathlib import Path
@@ -83,6 +84,22 @@ class TestGrokBranch(unittest.TestCase):
             self.assertEqual(args[args.index("--permission-mode") + 1], "default", cmd)
             self.assertIn("--disallowedTools", args, cmd)
 
+    def test_stored_permission_flags_are_stripped_before_the_read_only_ones(self):
+        # Append-only would ship a stored --dangerously-skip-permissions beside
+        # --permission-mode default; which wins is the CLI parser's business.
+        lane = {"name": "W", "command": "claude-tencent",
+                "args": ["--model", "m", "--dangerously-skip-permissions", "-p"]}
+        args = tp.build_cli_args(lane)
+        self.assertNotIn("--dangerously-skip-permissions", args)
+        self.assertEqual(args.count("--permission-mode"), 1)
+        lane = {"name": "W", "command": "claude",
+                "args": ["--permission-mode", "bypassPermissions", "--allowedTools", "Bash", "-p"]}
+        args = tp.build_cli_args(lane)
+        self.assertEqual(args.count("--permission-mode"), 1)
+        self.assertEqual(args[args.index("--permission-mode") + 1], "default")
+        self.assertEqual(args.count("--allowedTools"), 1)
+        self.assertNotIn("bypassPermissions", args)
+
     def test_an_unknown_cli_keeps_its_args_verbatim(self):
         args = ["--flag", "-p", "{prompt}"]
         self.assertEqual(tp.build_cli_args({"name": "X", "command": "other-cli", "args": args}), args)
@@ -141,6 +158,35 @@ class TestStderrOnEmptyStdout(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             tp.cli_with_tools({"name": "L", "command": exe, "args": ["{prompt}"]}, "brief")
         self.assertIn("exit 1: Max turns reached", str(ctx.exception))
+
+
+class TestCliTimeoutKillsGroup(unittest.TestCase):
+    def test_timeout_kills_the_whole_process_group(self):
+        # subprocess.run's timeout kills only the direct child; cli_with_tools
+        # must killpg like cli_lane or the agent's tool subprocesses orphan
+        # inside the reviewed checkout (CLAUDE.md's load-bearing rule).
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        pidfile = tmp / "child.pid"
+        exe = tmp / "sleeper"
+        exe.write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env bash
+            sleep 120 &
+            echo $! > {pidfile}
+            sleep 120
+            """))
+        exe.chmod(0o755)
+        lane = {"name": "L", "command": str(exe), "args": [], "timeout": 1}
+        with self.assertRaises(RuntimeError) as ctx:
+            tp.cli_with_tools(lane, "brief")
+        self.assertIn("process group killed", str(ctx.exception))
+        child = int(pidfile.read_text().strip())
+        self.addCleanup(lambda: os.path.exists(f"/proc/{child}") and os.kill(child, 9))
+        for _ in range(40):  # SIGKILL delivery/reaping is not instantaneous
+            if not os.path.exists(f"/proc/{child}"):
+                break
+            time.sleep(0.05)
+        self.assertFalse(os.path.exists(f"/proc/{child}"), f"orphaned grandchild {child} still running")
 
 
 if __name__ == "__main__":

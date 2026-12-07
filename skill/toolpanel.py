@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -223,6 +224,14 @@ def build_cli_args(lane):
         # take this branch too. Without it they kept their stored args verbatim
         # — including the wrapper's own --dangerously-skip-permissions — and
         # reviewed the checkout with full write and exec access.
+        # Strip any permission/tool flags a stored config already carries: the
+        # branch appends its own below, and a stored --dangerously-skip-permissions
+        # or `--permission-mode bypassPermissions` surviving beside them would
+        # hand the lane write+exec in the checkout (the grok branch drops its
+        # stored overrides for the same reason, #134). Boolean flags are filtered
+        # separately — _drop_options would eat the token after them.
+        args = _drop_options(args, ("--permission-mode", "--allowedTools", "--disallowedTools", "--settings"))
+        args = [a for a in args if a not in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")]
         # Read-only tools, no user hooks: the lane must see the repo, not this operator's memory.
         args += ["--allowedTools", "Read,Grep,Glob,Bash(git diff:*),Bash(git show:*),Bash(git log:*),Bash(git grep:*)",
                  # bypassPermissions in the user's settings would otherwise hand the
@@ -262,14 +271,29 @@ def cli_with_tools(lane, brief):
     args = build_cli_args(lane)
     stdin = text if lane.get("stdin") else None
     cmd = [lane["command"]] + [text if a == "{prompt}" else a for a in args]
-    r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, cwd=REPO, env=rt.child_env(lane),
-                       timeout=lane.get("timeout", 900) * 2, start_new_session=True)
-    stderr = rt.ANSI_RE.sub("", r.stderr).strip()
-    if r.returncode != 0:
-        raise RuntimeError(f"exit {r.returncode}: {stderr[:300]}")
+    # Popen + killpg on timeout, mirroring cli_lane in roundtable: subprocess.run's
+    # timeout kills only the direct child, and start_new_session without killpg
+    # leaves the agent runtime and its tool subprocesses orphaned in the reviewed
+    # checkout — the failure this project exists to eliminate (CLAUDE.md).
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            cwd=REPO, env=rt.child_env(lane), start_new_session=True)
+    with proc:
+        try:
+            out, err = proc.communicate(stdin, timeout=lane.get("timeout", 900) * 2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait(timeout=10)
+            raise RuntimeError(f"timed out after {lane.get('timeout', 900) * 2}s (process group killed)") from None
+    stderr = rt.ANSI_RE.sub("", err).strip()
+    if proc.returncode != 0:
+        raise RuntimeError(f"exit {proc.returncode}: {stderr[:300]}")
     # The stderr tail travels with the answer: on exit 0 with nothing on stdout it
     # is the only place the reason lives (a sandbox refusal reads as EMPTY otherwise, #135).
-    return rt.ANSI_RE.sub("", r.stdout).strip(), None, "stop", stderr[-STDERR_TAIL:]
+    return rt.ANSI_RE.sub("", out).strip(), None, "stop", stderr[-STDERR_TAIL:]
 
 
 def main():
